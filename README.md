@@ -36,9 +36,9 @@ host-side tests.
 
 | Key | Short press | Double press | Long press |
 | --- | --- | --- | --- |
-| Top | Frequency / channel up | Next memory bank (M mode) | Adjust setting value |
-| Middle | Frequency / channel down | — | PTT (hold to transmit) |
-| OK / bottom | V/M mode toggle | Previous memory channel | Settings menu |
+| Top | Frequency / channel up | Next memory bank (M mode), step down (VFO mode) | V/M mode toggle |
+| Middle | Frequency / channel down | — | PTT (hold to transmit, release to stop) |
+| OK / bottom | V/M mode toggle | Previous memory channel (M mode), custom side action (VFO mode) | Settings menu |
 
 Holding the OK key in the settings menu opens the 12-item configuration
 screen; the network and provisioning pages are reached from there.
@@ -92,6 +92,10 @@ gate before flashing:
 python tools/check_repo.py
 python tools/verify_firmware.py build
 ```
+
+## Detailed documentation
+
+[English](docs/README.md) · [简体中文](docs/README.zh_CN.md)
 
 ## License
 
