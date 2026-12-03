@@ -1,67 +1,48 @@
-# IC-7100 Pocket Radio
+[English](README.en.md) · 简体中文
 
-A pocket CI-V console for the **ICOM IC-7100**, built on ESP32-C3. It turns a
-small display-and-three-key device into a handheld control head for the radio:
-change frequency and memory channels, key the transmitter, and read live
-meters, straight from the radio's TCP serial server on your Wi-Fi network.
+# IC-7100 随身控制台
 
-No FoloToy AI Passport account, cloud service, or companion app is needed.
-Everything runs locally between this device and your IC-7100.
+基于 **ESP32-C3** 的 ICOM IC-7100 手持 CI‑V 控制台。一块 240×320 屏幕加三个按键，就能把电台变成可随身携带的控制头：调频率、切记忆频道、按键发射、读取实时仪表。设备通过 Wi‑Fi 内的 TCP 串口透传连接 IC‑7100，**不需要 FoloToy AI Passport 账号、云服务或配套 App**，全部功能在本机与电台之间完成。
 
-## What it does
+## 功能
 
-- **Frequency and memory control** — in VFO mode the top/middle keys step the
-  frequency; short-press the OK key to switch to memory mode, where the same
-  keys step through channels. A double-press of the top key changes the
-  memory bank (A–E), and the OK key can be reassigned to step memory channels
-  down. Step size, V/M behavior and key functions are configurable.
-- **PTT** — hold the middle key to transmit, release to stop. The transmit
-  state is also read back from the radio and shown on screen.
-- **Live meters** — signal strength, transmit power, SWR, supply voltage and
-  current are polled over CI-V and displayed on the home screen.
-- **Waterfall display** — a bounded 64-bin spectrum history rendered on the
-  screen, kept independent of LVGL so the history logic can be unit-tested.
-- **Battery status** — reads the fuel gauge and shows both a percentage and a
-  four-segment icon; a missing gauge is handled gracefully.
-- **Provisioning page** — a small SoftAP web form (`AI-Passport-ICOM` →
-  `192.168.4.1`) sets the Wi-Fi network, the radio's IP/port, the CI-V address
-  and other preferences. Settings persist in NVS.
+- **频率与记忆控制** — VFO 模式用上/中键调频率；OK 键短按切换到 M 记忆模式，用同样按键切换频道。上键双击切换 A–E 记忆组；OK 键双击可在记忆模式退一个频道，也可自定义为侧键功能。步进、V/M 行为和按键功能均可设置。
+- **PTT 发射** — 长按中键约 0.5 秒开始发射，松开即停；发射状态从电台回读并显示，页面切换时会强制停发，避免按键卡住导致长发。
+- **实时仪表** — 通过 CI‑V 轮询信号强度、发射功率、驻波比、供电电压与电流，显示在主页。Wi‑Fi 状态和电台链路状态分开显示。
+- **频谱显示** — 有界的 64 段频谱历史；逻辑独立于 LVGL，可单独做主机测试。
+- **电池状态** — 读取电量计，显示百分比与四段电量图标；未装电量计时按不可用处理。
+- **配网页** — 连接热点 `AI-Passport-ICOM` 后访问 `192.168.4.1`，设置 Wi‑Fi、电台 IP/端口、CI‑V 地址等参数，保存在 NVS 中，掉电不丢失。
 
-The device connects to the IC-7100 over a TCP serial passthrough (CI-V frames
-`FE FE 88 E0 <cmd> FD`). The transport, protocol encoding, UI, battery and
-waterfall logic are separated so the protocol and presentation helpers have
-host-side tests.
+CI‑V 帧格式为 `FE FE 88 E0 <命令> FD`。传输、协议编解码、界面、电量与频谱逻辑相互分离，协议和界面辅助代码都有主机侧测试。
 
-## Operation
+## 按键操作
 
-| Key | Short press | Double press | Long press |
+| 按键 | 短按 | 双击 | 长按 |
 | --- | --- | --- | --- |
-| Top | Frequency / channel up | Next memory bank (M mode), step down (VFO mode) | V/M mode toggle |
-| Middle | Frequency / channel down | — | PTT (hold to transmit, release to stop) |
-| OK / bottom | V/M mode toggle | Previous memory channel (M mode), custom side action (VFO mode) | Settings menu |
+| 上键 | 频率 / 频道 +1 | 切换记忆组 A–E（M 模式）；反向步进（VFO 模式） | V/M 模式切换 |
+| 中键 | 频率 / 频道 −1 | 无定义 | PTT 发射，松开停发 |
+| OK 键 | V/M 模式切换 | 上一记忆频道（M 模式）；自定义侧键功能（VFO 模式） | 打开设置菜单 |
 
-Holding the OK key in the settings menu opens the 12-item configuration
-screen; the network and provisioning pages are reached from there.
+设置菜单共 10 项：工作模式、调谐步进、发射功率、降噪 NR、V/M 模式、M 记忆组、接收音量、上键功能、中键功能、网络与配网。菜单内上键短按增加数值、双击/长按减少数值；OK 短按切下一项、双击切上一项、长按返回。
 
-## Code layout
+## 代码结构
 
-| Path | Purpose |
+| 路径 | 作用 |
 | --- | --- |
-| `main/icom_protocol.c`, `.h` | CI-V / transport frame build and parse helpers (pure logic, host-tested) |
-| `main/icom_net.c`, `.h` | Wi-Fi station, TCP serial link, polling, reconnect and command queue |
-| `main/app_ui.c`, `.h` | Screens, key actions, LVGL widgets and CJK font selection |
-| `main/app_audio.c`, `.h` | Audio path and codec handling |
-| `main/app_config.c`, `.h` | NVS-backed configuration |
-| `main/app_provision.c`, `.h` | SoftAP web provisioning form and handlers |
-| `main/battery_status.c`, `.h` | Battery presentation helpers |
-| `main/waterfall.c`, `.h` | Bounded spectrum history |
-| `components/bsp/` | Display, button, I2C, battery and audio board support |
-| `tests/` | Host unit tests (protocol, battery, waterfall, key guard, etc.) |
-| `tools/` | Build, font-generation, coverage and firmware verification scripts |
+| `main/icom_protocol.c`、`icom_protocol.h` | CI‑V 帧构造与解析（纯逻辑，主机测试） |
+| `main/icom_net.c`、`icom_net.h` | Wi‑Fi、TCP 串口透传、轮询、重连与命令队列 |
+| `main/app_ui.c`、`app_ui.h` | 页面、按键动作、LVGL 控件与中文字体 |
+| `main/app_audio.c`、`app_audio.h` | 音频通道与编解码器 |
+| `main/app_config.c`、`app_config.h` | NVS 参数存储 |
+| `main/app_provision.c`、`app_provision.h` | SoftAP 配网页与保存处理 |
+| `main/battery_status.c`、`main/waterfall.c` | 电量显示与有界频谱历史 |
+| `components/bsp/` | 显示、按键、I2C、电池与音频板级支持 |
+| `tests/` | 协议、电量、频谱、按键保护等主机单元测试 |
+| `tools/` | 构建、字库生成、字形检查与固件校验脚本 |
 
-## Building
+## 编译
 
-Requires ESP-IDF 5.5.3 for ESP32-C3. From this directory:
+需要 ESP-IDF 5.5.3（ESP32-C3）。在本目录执行：
 
 ```sh
 idf.py set-target esp32c3
@@ -69,34 +50,28 @@ idf.py build
 idf.py -p <PORT> flash monitor
 ```
 
-Wi-Fi credentials are **not** bundled. Use the provisioning page to set the
-network and your radio's address. `sdkconfig.defaults` holds the target, flash
-size (8 MB), custom partition table, console over USB-Serial-JTAG and LVGL
-settings; `sdkconfig` is intentionally not committed.
+仓库不包含 Wi‑Fi 凭证；请用配网页设置网络和电台地址。`sdkconfig.defaults` 包含目标芯片、8 MB Flash、自定义分区表、USB Serial/JTAG console 和 LVGL 配置；`sdkconfig` 不提交。
 
-Chinese UI text uses a generated SimHei subset (`main/app_font_cjk_16.c`).
-After editing any on-screen string, regenerate the font and check coverage:
+界面中文使用生成的 SimHei 子集 `main/app_font_cjk_16.c`。修改任何屏幕文案后，重新生成字库并检查覆盖：
 
 ```sh
 python tools/build_ui_font.py --font C:/Windows/Fonts/simhei.ttf --no-compress
 python tools/check_font_coverage.py
 ```
 
-## Testing
+## 测试
 
-The protocol, battery, waterfall and key-guard logic is independent of
-ESP-IDF and LVGL and can be tested on the host. Run the repository validation
-gate before flashing:
+协议、电量、频谱和按键保护逻辑不依赖 ESP-IDF/LVGL，可在主机上测试。烧录前运行仓库校验：
 
 ```sh
 python tools/check_repo.py
 python tools/verify_firmware.py build
 ```
 
-## Detailed documentation
+## 详细文档
 
-[English](docs/README.md) · [简体中文](docs/README.zh_CN.md)
+[中文说明](docs/README.zh_CN.md) · [English](docs/README.md)
 
-## License
+## 许可证
 
-See [LICENSE](LICENSE).
+见 [LICENSE](LICENSE)。
