@@ -1410,10 +1410,14 @@ static void ui_tick_cb(lv_timer_t *timer)
     else if (s_settings_open) target = s_settings_scr;
     if (lv_screen_active() != target) lv_screen_load(target);
 
+    // 页面切换与按键反馈每 tick 检查；仪表/文本 200ms 刷新一次即可。
+    // 100ms 全量重绘叠加 MP3 解码与收流，会把单核 IDLE 挤到饿死（真机 TWDT 刷屏）。
     if (s_network_open) refresh_network();
     else if (s_settings_open) refresh_settings();
-    else if (radio_app_is_receiver()) refresh_receiver();
-    else refresh_main();
+    else if ((s_ui_ticks & 1U) == 0U) {
+        if (radio_app_is_receiver()) refresh_receiver();
+        else refresh_main();
+    }
 }
 
 esp_err_t app_ui_init(void)

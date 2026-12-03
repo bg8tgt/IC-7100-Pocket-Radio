@@ -15,6 +15,7 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_task_wdt.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
@@ -56,13 +57,14 @@ static const char *TAG = "radio_app";
 // 在 128kbps 直播流上也会阻塞约 32ms，I2S DMA 只有约 30ms 缓冲，周期性
 // underrun 就是"还在播但卡顿"。现在由独立 fetch 任务阻塞读 HTTP 并写入
 // 环形缓冲，解码任务只从环形缓冲取数据，永远不等网络。
-// 12KB/16KB 都会挤掉 ES8311 I2S DMA 描述符或让 fetch 任务创建失败，
-// 8KB 是实测唯一稳定值；源端 2~3s 突发仍会造成偶发缓冲见底。
-#define FETCH_RING_SIZE       (8 * 1024)
+// 8KB 环 + 4KB 栈在起播后只剩 4~7KB 堆，源端一断流就连 fetch 任务的栈
+// 都分配不出来（真机日志：create fetch task failed heap=6808），随后刷
+// "播放失败"。收音机模式没有 PSRAM，4KB 环 + 3KB 栈留出重连余量优先。
+#define FETCH_RING_SIZE       (4 * 1024)
 #define FETCH_READ_CHUNK      NET_READ_CHUNK
 #define FETCH_READ_TIMEOUT_MS 1200         // fetch 任务单独用，便于快速切台
-#define FETCH_PREBUFFER       (4 * 1024)   // 开声前先在环形缓冲攒够
-#define FETCH_TASK_STACK      4096
+#define FETCH_PREBUFFER       (2 * 1024)   // 开声前先在环形缓冲攒够
+#define FETCH_TASK_STACK      3072
 #define PCM_MAX_SAMPLES       (1152 * 2)
 #define META_INT_DEFAULT      0
 
@@ -114,6 +116,7 @@ static uint8_t *s_fetch_ring;
 static volatile size_t s_fetch_head;
 static volatile size_t s_fetch_tail;
 static volatile bool s_fetch_done;
+static bool s_wdt_active;   // 播放任务已订阅看门狗时由自己喂狗
 static volatile bool s_fetch_failed;
 static volatile bool s_fetch_abort;
 static volatile uint32_t s_fetch_bytes;
@@ -370,6 +373,9 @@ static esp_http_client_handle_t stream_connect(uint32_t epoch,
         .keep_alive_enable = false,
     };
     for (int attempt = 0; attempt < RECONNECT_MAX && stream_epoch_valid(epoch); ++attempt) {
+        // 连接+重试最长可达 3×3s，期间若拿到 404 会长时间不返回；fetch 任务
+        // 已订阅看门狗，必须在每次重试前喂一次，否则 5s 后整核 WDT 打印。
+        (void)esp_task_wdt_reset();
         esp_http_client_handle_t client = esp_http_client_init(&cfg);
         if (client == NULL) {
             ESP_LOGW(TAG, "http client init failed, retry %d/%d", attempt + 1, RECONNECT_MAX);
@@ -408,7 +414,11 @@ static esp_http_client_handle_t stream_connect(uint32_t epoch,
 static void stream_fetch_task(void *arg)
 {
     const uint32_t epoch = (uint32_t)(uintptr_t)arg;
-    ring_reset();
+    // 取流任务整段生命周期内都由自己喂狗：它按固定节拍轮询，长期占用
+    // 单核时 IDLE 排不上队，若仍由 IDLE 喂狗会每 5s 刷屏并拖慢串口。
+    const bool wdt_ok = (esp_task_wdt_add(NULL) == ESP_OK);
+    // 环形缓冲是否复位由 fetch_start 决定：首播要清空，原地补流必须保留
+    // 正在播放的尾巴，否则每次源端分段关闭都会听出一个空隙。
     s_fetch_done = false;
     s_fetch_failed = false;
     s_fetch_bytes = 0;
@@ -418,6 +428,7 @@ static void stream_fetch_task(void *arg)
         if (stream_epoch_valid(epoch)) s_fetch_failed = true;
         s_fetch_done = true;
         s_fetch_task = NULL;
+        if (wdt_ok) esp_task_wdt_delete(NULL);
         vTaskDelete(NULL);
         return;
     }
@@ -431,12 +442,13 @@ static void stream_fetch_task(void *arg)
     uint8_t tmp[FETCH_READ_CHUNK];
 
     while (stream_epoch_valid(epoch) && !s_fetch_abort) {
-        // 固定让出 2ms：两个高优先级任务若都只按 1ms 周期阻塞，
-        // 单核上 IDLE 会一直拿不到 CPU 并触发 TWDT（真机已复现）。
-        vTaskDelay(pdMS_TO_TICKS(2));
+        // 固定让出：4KB 环只有约 0.5s 余量，需要比大缓冲更勤地补充，
+        // 但不能空转；6ms 足以跟上 512B/64ms 的来流节奏。
+        vTaskDelay(pdMS_TO_TICKS(6));
+        if (wdt_ok) esp_task_wdt_reset();
         const size_t space = ring_space();
         if (space == 0) {
-            vTaskDelay(pdMS_TO_TICKS(1));
+            vTaskDelay(pdMS_TO_TICKS(2));
             continue;
         }
         size_t want = space < sizeof(tmp) ? space : sizeof(tmp);
@@ -491,17 +503,19 @@ static void stream_fetch_task(void *arg)
     esp_http_client_cleanup(client);
     s_fetch_done = true;
     s_fetch_task = NULL;
+    if (wdt_ok) esp_task_wdt_delete(NULL);
     vTaskDelete(NULL);
 }
 
-static esp_err_t fetch_start(uint32_t epoch, uint16_t index)
+static esp_err_t fetch_start(uint32_t epoch, uint16_t index, bool reset_ring)
 {
     if (!radio_stations_get(index, &s_fetch_station)) return ESP_ERR_NOT_FOUND;
 
     // 切台/重连前等上一个 fetch 任务退出。它独占自己的 HTTP client，
-    // 但环形缓冲是共享的，必须等它彻底停止写入再复位索引。
+    // 但环形缓冲是共享的，必须等它彻底停止写入再动索引。
     int64_t wait_start = esp_timer_get_time();
     while (s_fetch_task != NULL && esp_timer_get_time() - wait_start < 2500000) {
+        if (s_wdt_active) esp_task_wdt_reset();
         vTaskDelay(pdMS_TO_TICKS(2));
     }
     if (s_fetch_task != NULL) {
@@ -509,7 +523,9 @@ static esp_err_t fetch_start(uint32_t epoch, uint16_t index)
         return ESP_ERR_INVALID_STATE;
     }
 
-    ring_reset();
+    // 原地补流（reset_ring=false）必须保留环里正在消费的字节，否则源端每次
+    // 分段关闭都会在听感上留下一个空隙。新旧流拼接交给 find_sync 对齐。
+    if (reset_ring) ring_reset();
     s_fetch_done = false;
     s_fetch_failed = false;
     s_fetch_abort = false;
@@ -526,8 +542,8 @@ static esp_err_t fetch_start(uint32_t epoch, uint16_t index)
 
 // 播放一段流，直到服务器断开/出错/被切台。返回 true 表示确实解出过音频，
 // 用于区分"服务器正常换连接"和"根本没连上/没数据"。
-static bool stream_play(uint32_t epoch, radio_mp3_t *dec, uint8_t *win,
-                        int16_t *pcm)
+static bool stream_play(uint32_t epoch, uint16_t index, radio_mp3_t *dec,
+                        uint8_t *win, int16_t *pcm)
 {
     size_t win_len = 0;
     int64_t idle_since = esp_timer_get_time();
@@ -535,12 +551,16 @@ static bool stream_play(uint32_t epoch, radio_mp3_t *dec, uint8_t *win,
     // 拿它当起点会让 played_ms 永远是 0。
     const int64_t play_started_us = idle_since;
     uint32_t frames = 0;
-    bool info_applied = false;
+    int64_t stat_at = play_started_us;
     int stall = 0;
+    // 源端（蜻蜓）常以 8s 左右的分段关闭连接。播放任务原地补流，不退出、
+    // 也不把界面打回"连接中"，听感只是一次短暂补流。
+    int reconnects_left = 5;
 
     // 预缓冲：等 fetch 任务把环形缓冲攒到目标水位再开声。
     while (ring_used() < FETCH_PREBUFFER && !s_fetch_done &&
            stream_epoch_valid(epoch)) {
+        if (s_wdt_active) esp_task_wdt_reset();
         vTaskDelay(pdMS_TO_TICKS(2));
     }
     if (!stream_epoch_valid(epoch)) return false;
@@ -569,19 +589,22 @@ static bool stream_play(uint32_t epoch, radio_mp3_t *dec, uint8_t *win,
         ESP_LOGE(TAG, "音频唤醒失败: %s", esp_err_to_name(wake_err));
         return false;
     }
-    // 首帧先用 44100Hz/2ch 打开；后续按解码器实际信息重配。
-    const esp_err_t fmt_err = bsp_audio_set_format(44100, 16, 2);
-    if (fmt_err != ESP_OK) {
-        if (!stream_current(epoch)) return false;
-        ESP_LOGE(TAG, "音频格式设置失败: %s", esp_err_to_name(fmt_err));
-        return false;
-    }
+    // 不要先按 44100 猜一个格式再重建：48k 流会在真实格式到达前多开一次
+    // codec，重建失败时返回值又被忽略，于是 48k 数据一直跑在 44.1k 时钟上
+    // —— 听感就是整体慢放、音调偏低、发闷。等首帧解出真实采样率后一次性
+    // 打开；格式之后若变化（拼接流/插播）也在这里重配。
+    bool audio_ready = false;
+    uint32_t audio_rate = 0;
+    uint8_t audio_ch = 0;
     bsp_audio_set_volume(s_volume);
     if (stream_current(epoch)) s_status.state = RADIO_PLAYING;
 
     while (stream_epoch_valid(epoch)) {
-        // 5ms 让出既足够喂 IDLE，又不影响 26ms/帧的音频供给。
-        vTaskDelay(pdMS_TO_TICKS(5));
+        // 这里不能有固定延时：I2S 阻塞写本身就是节拍器，写满一帧正好是
+        // 1152/采样率 秒。旧代码每轮再睡 8ms，等于每 24ms 音频多花 8ms，
+        // 供给必然慢于消耗，表现为持续欠载（沙哑）且内容比真实时间短
+        //（实测 260s 只放出 224s 音频）。只有取不到数据时才短暂让出。
+        if (s_wdt_active) esp_task_wdt_reset();
 
         // ---- 从环形缓冲填充解码窗口 ----
         // 这里绝不碰 HTTP。fetch 任务在后台阻塞读网络；本任务只做纯内存
@@ -591,15 +614,28 @@ static bool stream_play(uint32_t epoch, radio_mp3_t *dec, uint8_t *win,
         if (got > 0) {
             win_len += got;
             idle_since = esp_timer_get_time();
+        } else if (win_len > 0) {
+            // 只有环形缓冲没补上新字节时才让出 1ms，避免空转占满单核。
+            vTaskDelay(pdMS_TO_TICKS(1));
         }
 
         if (win_len == 0) {
-            if (s_fetch_done) break;
+            if (s_fetch_done) {
+                // 流被源端关闭（蜻蜓每段约 8s）：原地补一条连接，保留环形
+                // 缓冲里尚未播完的尾巴。界面状态保持"播放中"，不再跳回
+                // "连接中"——这正是现场看到"在放声音却显示连接中"的原因。
+                if (reconnects_left-- > 0 &&
+                    fetch_start(epoch, index, false) == ESP_OK) {
+                    idle_since = esp_timer_get_time();
+                    continue;
+                }
+                break;
+            }
             if (esp_timer_get_time() - idle_since > HTTP_TIMEOUT_MS * 1000LL) {
                 ESP_LOGW(TAG, "fetch idle timeout");
                 break;
             }
-            vTaskDelay(pdMS_TO_TICKS(2));
+            vTaskDelay(pdMS_TO_TICKS(1));
             continue;
         }
 
@@ -624,21 +660,50 @@ static bool stream_play(uint32_t epoch, radio_mp3_t *dec, uint8_t *win,
         size_t samples = 0;
         if (radio_mp3_decode(dec, win, &bytes_left, pcm, PCM_MAX_SAMPLES, &samples)) {
             stall = 0;
-            if (!info_applied) {
-                uint32_t rate = 0, kbps = 0;
-                uint8_t ch = 0;
-                if (radio_mp3_info(dec, &rate, &ch, &kbps) && rate > 0) {
-                    bsp_audio_set_format(rate, 16, ch);
-                    s_status.sample_rate = rate;
-                    s_status.channels = ch;
-                    s_status.bitrate_kbps = kbps;
-                    info_applied = true;
+            uint32_t rate = 0, kbps = 0;
+            uint8_t ch = 0;
+            // info 只在采样率/声道变化时置位，因此这里天然兼顾"首帧开声"
+            // 和"流中途换格式（插播/拼接）"两种情况。
+            if (radio_mp3_info(dec, &rate, &ch, &kbps) &&
+                (!audio_ready || rate != audio_rate || ch != audio_ch)) {
+                esp_err_t fe = bsp_audio_set_format(rate, 16, ch);
+                if (fe != ESP_OK) {
+                    // 半关闭的 codec 状态常导致首次 open 失败，唤醒后再试一次。
+                    ESP_LOGW(TAG, "codec 打开 %uHz/%uch 失败(%s)，重试",
+                             (unsigned)rate, ch, esp_err_to_name(fe));
+                    (void)bsp_audio_wake();
+                    fe = bsp_audio_set_format(rate, 16, ch);
+                }
+                if (fe == ESP_OK) {
+                    audio_ready = true;
+                    audio_rate = rate;
+                    audio_ch = ch;
+                    bsp_audio_set_volume(s_volume);
                     ESP_LOGI(TAG, "audio %u Hz %u ch %u kbps", rate, ch, kbps);
+                } else {
+                    ESP_LOGE(TAG, "codec 打开 %uHz/%uch 持续失败: %s",
+                             (unsigned)rate, ch, esp_err_to_name(fe));
+                }
+                s_status.sample_rate = rate;
+                s_status.channels = ch;
+                s_status.bitrate_kbps = kbps;
+            }
+            if (audio_ready) {
+                write_all_pcm(pcm, samples);
+                ++frames;
+                reconnects_left = 5;   // 只要还在出声，补流预算就重置
+                s_status.played_ms =
+                    (uint32_t)((esp_timer_get_time() - play_started_us) / 1000);
+                // 10s 一条健康统计：frames × 一帧时长 应约等于 wall。
+                // 明显偏小说明 PCM 供给追不上 I2S（欠载），听感就是沙哑/慢放。
+                const int64_t now = esp_timer_get_time();
+                if (now - stat_at >= 10000000LL) {
+                    stat_at = now;
+                    ESP_LOGI(TAG, "stat wall=%ums frames=%u ring=%u heap=%u",
+                             (unsigned)((now - play_started_us) / 1000), (unsigned)frames,
+                             (unsigned)ring_used(), (unsigned)esp_get_free_heap_size());
                 }
             }
-            write_all_pcm(pcm, samples);
-            ++frames;
-            s_status.played_ms = (uint32_t)((esp_timer_get_time() - play_started_us) / 1000);
         }
         const int consumed = (int)win_len - (int)bytes_left;
         if (consumed > 0) {
@@ -699,7 +764,7 @@ static void play_station(uint32_t epoch, uint16_t index,
     int fails = 0;
     while (stream_epoch_valid(epoch)) {
         // HTTP 连接、阻塞读和 ICY 剥离全部交给 fetch 任务；本任务只解码。
-        const esp_err_t fe = fetch_start(epoch, index);
+        const esp_err_t fe = fetch_start(epoch, index, true);
         if (fe != ESP_OK) {
             if (!stream_epoch_valid(epoch)) return;
             if (++fails >= 3) {
@@ -713,7 +778,7 @@ static void play_station(uint32_t epoch, uint16_t index,
             continue;
         }
 
-        const bool played = stream_play(epoch, dec, win, pcm);
+        const bool played = stream_play(epoch, index, dec, win, pcm);
         // 消费者已停（正常流结束/音频初始化失败/切台）：通知 fetch 任务
         // 立即放弃阻塞读并释放 client，否则重连时会被旧任务挡住。
         s_fetch_abort = true;
@@ -725,8 +790,9 @@ static void play_station(uint32_t epoch, uint16_t index,
             ESP_LOGE(TAG, "连续 %d 次没有解出音频，停止重试", fails);
             return;
         }
-        // 服务器主动断开/读超时：稍等后重连，界面保持"连接中"直到成功。
-        if (stream_current(epoch)) s_status.state = RADIO_PLAY_CONNECTING;
+        // 只在"这次完全没出过声"时才把界面打回连接中。播过声音的流断开
+        // 由播放任务原地补流；这里再设一次会让界面在播放中/连接中之间闪。
+        if (!played && stream_current(epoch)) s_status.state = RADIO_PLAY_CONNECTING;
         ESP_LOGW(TAG, "流中断，自动重连 (%d/3)", fails);
         vTaskDelay(pdMS_TO_TICKS(RECONNECT_MS * 2));
     }
@@ -738,6 +804,14 @@ static esp_err_t start_stream(uint16_t index);   // 定义在任务之后
 static void stream_task(void *arg)
 {
     (void)arg;
+    // 先建音频通道，再分配大块缓冲。I2S DMA 需要内部 RAM 的连续块，
+    // 若先拿 8KB 环 + 2KB 窗口把堆切碎，bsp_audio_init() 会返回
+    // ESP_ERR_NO_MEM，界面表现为"播放失败"（真机日志已复现，重连一次才成功）。
+    const esp_err_t pre_err = bsp_audio_init();
+    if (pre_err != ESP_OK) {
+        ESP_LOGW(TAG, "audio init deferred: %s", esp_err_to_name(pre_err));
+    }
+    s_wdt_active = (esp_task_wdt_add(NULL) == ESP_OK);
     uint8_t *win = (uint8_t *)heap_caps_malloc(WIN_SIZE, MALLOC_CAP_8BIT);
     int16_t *pcm = (int16_t *)heap_caps_malloc(PCM_MAX_SAMPLES * sizeof(int16_t), MALLOC_CAP_8BIT);
     s_fetch_ring = (uint8_t *)heap_caps_malloc(FETCH_RING_SIZE, MALLOC_CAP_8BIT);
@@ -770,6 +844,7 @@ restart:
         } else {
             // 已播完/失败，等下一次请求。任务常驻，不再反复申请 24KB 栈。
             vTaskDelay(pdMS_TO_TICKS(30));
+            if (s_wdt_active) esp_task_wdt_reset();
             // 网络断开时间超过重试预算会落到"播放失败"，之后即使 Wi-Fi
             // 恢复也没有人重新拉流（典型场景：在收音机里开配网热点再关掉）。
             // 拿到新 IP 时自动重播当前台。
@@ -809,6 +884,7 @@ cleanup:
     // 否则它醒来后写向已释放内存。读超时已缩到 1.2s，这里留 2.5s 余量。
     int64_t fetch_wait = esp_timer_get_time();
     while (s_fetch_task != NULL && esp_timer_get_time() - fetch_wait < 2500000) {
+        if (s_wdt_active) esp_task_wdt_reset();
         vTaskDelay(pdMS_TO_TICKS(2));
     }
     if (s_fetch_task != NULL) {
@@ -820,6 +896,10 @@ cleanup:
     if (dec) radio_mp3_destroy(dec);
     if (win) heap_caps_free(win);
     if (pcm) heap_caps_free(pcm);
+    if (s_wdt_active) {
+        esp_task_wdt_delete(NULL);
+        s_wdt_active = false;
+    }
     vTaskDelete(NULL);
 }
 
