@@ -73,25 +73,34 @@ static void audio_task(void *arg)
             s_alert = false;
         }
     }
+    // 由任务自己清句柄：stop() 只设 s_running=false，不能替任务宣布"已退出"。
+    if (s_task == xTaskGetCurrentTaskHandle()) s_task = NULL;
     vTaskDelete(NULL);
 }
 
 esp_err_t app_audio_start(uint8_t volume_percent)
 {
     if (s_running) return ESP_OK;
+    // 上一个音频任务可能还没退干净：s_running 是共享标志，直接再起一个会让
+    // 两者同时写 I2S。等它退出（最多 1s）再启动。
+    for (int i = 0; i < 100 && s_task != NULL; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
     esp_err_t err = bsp_audio_init();
     if (err != ESP_OK) return err;
     err = bsp_audio_set_format(AUDIO_SAMPLE_RATE, 16, 1);
     if (err != ESP_OK) return err;
     bsp_audio_set_volume(volume_percent);
 
-    s_rx_free = xQueueCreate(RX_SLOTS, sizeof(uint8_t *));
-    s_rx_ready = xQueueCreate(RX_SLOTS, sizeof(uint8_t *));
-    if (!s_rx_free || !s_rx_ready) {
-        if (s_rx_free) vQueueDelete(s_rx_free);
-        if (s_rx_ready) vQueueDelete(s_rx_ready);
-        return ESP_ERR_NO_MEM;
-    }
+    // 队列长期复用，不在 stop() 里删除：旧任务可能仍阻塞在 xQueueReceive /
+    // xQueueSend 上，删掉正在使用的队列就是 use-after-free，会直接 panic
+    // （现场表现：切程序时偶发重启，回来看到"播放失败"）。
+    if (s_rx_free == NULL) s_rx_free = xQueueCreate(RX_SLOTS, sizeof(uint8_t *));
+    if (s_rx_ready == NULL) s_rx_ready = xQueueCreate(RX_SLOTS, sizeof(uint8_t *));
+    if (!s_rx_free || !s_rx_ready) return ESP_ERR_NO_MEM;
+    // 清掉上一轮可能残留的槽位，再按 RX_SLOTS 重新发牌，避免缓冲池越用越少。
+    xQueueReset(s_rx_free);
+    xQueueReset(s_rx_ready);
     for (size_t i = 0; i < RX_SLOTS; ++i) {
         uint8_t *p = s_rx_pool[i];
         (void)xQueueSend(s_rx_free, &p, 0);
@@ -105,8 +114,6 @@ esp_err_t app_audio_start(uint8_t volume_percent)
     s_have_part2 = false;
     if (xTaskCreate(audio_task, "icom_audio", AUDIO_TASK_STACK, NULL, 6, &s_task) != pdPASS) {
         s_running = false;
-        vQueueDelete(s_rx_free);
-        vQueueDelete(s_rx_ready);
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -116,17 +123,13 @@ void app_audio_stop(void)
 {
     if (!s_running) return;
     s_running = false;
-    if (s_task) {
-        vTaskDelay(pdMS_TO_TICKS(60));
-        s_task = NULL;
+    // 等任务真正退出（最多 1s：它可能正卡在一次阻塞 I2S 写上）。队列不删，
+    // 由 app_audio_start() 复用时重置，杜绝"删除别人正在用的队列"。
+    for (int i = 0; i < 100 && s_task != NULL; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
-    if (s_rx_free) {
-        vQueueDelete(s_rx_free);
-        s_rx_free = NULL;
-    }
-    if (s_rx_ready) {
-        vQueueDelete(s_rx_ready);
-        s_rx_ready = NULL;
+    if (s_task != NULL) {
+        ESP_LOGW(TAG, "音频任务尚未退出，队列保留复用");
     }
 }
 

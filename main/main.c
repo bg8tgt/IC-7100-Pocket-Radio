@@ -20,6 +20,7 @@
 #include "freertos/task.h"
 #include "icom_net.h"
 #include "key_guard.h"
+#include "radio_app.h"
 #include "nvs_flash.h"
 
 #define INPUT_QUEUE_DEPTH 8
@@ -131,10 +132,6 @@ void app_main(void)
 
     app_config_t cfg;
     app_config_get(&cfg);
-    const esp_err_t audio_err = app_audio_start(cfg.volume);
-    if (audio_err != ESP_OK) {
-        ESP_LOGE(TAG, "音频初始化失败: %s (界面仍可用于收发控制)", esp_err_to_name(audio_err));
-    }
 
     err = input_dispatch_init();
     if (err == ESP_OK) {
@@ -156,12 +153,17 @@ void app_main(void)
     }
     s_input_ready = (err == ESP_OK);
 
-    err = icom_net_start();
+    // 模式管理：按启动时恢复的模式拉起对应程序。
+    // 两个程序严格互斥——同一时刻只运行控制台或收音机其中一个。
+    err = radio_app_init();
+    if (err != ESP_OK) ESP_LOGE(TAG, "模式管理初始化失败: %s", esp_err_to_name(err));
+    err = radio_app_start_initial(cfg.volume);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "网络任务启动失败: %s", esp_err_to_name(err));
-        app_ui_toast("网络启动失败");
+        ESP_LOGE(TAG, "程序启动失败: %s", esp_err_to_name(err));
+        app_ui_toast("程序启动失败");
     }
 
-    ESP_LOGI(TAG, "就绪: 显示=OK 按键=%d 音频=%d 网络=%d",
-             (int)s_input_ready, (int)(audio_err == ESP_OK), (int)(err == ESP_OK));
+    ESP_LOGI(TAG, "就绪: 显示=OK 按键=%d 模式=%s",
+             (int)s_input_ready,
+             radio_app_is_receiver() ? "收音机" : "控制台");
 }

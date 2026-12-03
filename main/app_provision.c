@@ -8,6 +8,9 @@
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "icom_net.h"
+#include "radio_app.h"
+#include "radio_stations.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +50,16 @@ static esp_err_t send_html(httpd_req_t *req, const char *body)
 {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     return httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t send_text(httpd_req_t *req, const char *msg, int code)
+{
+    char status[32];
+    snprintf(status, sizeof(status), "%d %s", code,
+             code == 200 ? "OK" : (code == 500 ? "Internal Server Error" : "Bad Request"));
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    return httpd_resp_send(req, msg, HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t send_message(httpd_req_t *req, const char *title, const char *msg, int code)
@@ -253,6 +266,7 @@ static esp_err_t root_handler(httpd_req_t *req)
         "<button type='button' onclick='doAction(\"ap_off\")'>关闭热点</button>"
         "<button type='button' onclick='doAction(\"reconnect\")'>重连电台</button>"
         "<button type='button' onclick='doAction(\"cancel\")'>取消自动重连</button>"
+        "<p><a href='/manage'>电台列表与管理（增删 / 改名 / 同步控制）</a></p>"
         "<p id='actMsg'></p>"
         "<script>"
         "function doAction(a){var m=document.getElementById('actMsg');m.textContent='执行中...';"
@@ -498,6 +512,304 @@ static esp_err_t action_handler(httpd_req_t *req)
     return err;
 }
 
+// ---------------------------------------------------------------------------
+// Station management + panel sync. All output is streamed in small chunks so
+// the 130-entry list never needs a big RAM buffer on this no-PSRAM device.
+// ---------------------------------------------------------------------------
+static esp_err_t json_printf(httpd_req_t *req, const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof(buf)) return ESP_ERR_INVALID_SIZE;
+    return httpd_resp_send_chunk(req, buf, (size_t)n);
+}
+
+static size_t json_append_str(char *dst, size_t cap, size_t pos, const char *src)
+{
+    if (pos >= cap) return pos;
+    dst[pos++] = '"';
+    for (size_t i = 0; src != NULL && src[i] != '\0' && pos + 6 < cap; ++i) {
+        const unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            dst[pos++] = '\\';
+            dst[pos++] = (char)c;
+        } else if (c < 0x20) {
+            pos += (size_t)snprintf(dst + pos, cap - pos, "\\u%04x", (unsigned)c);
+        } else {
+            dst[pos++] = (char)c;
+        }
+    }
+    if (pos < cap) dst[pos++] = '"';
+    return pos;
+}
+
+static void append_station_json(char *buf, size_t cap, const radio_station_view_t *v,
+                                bool comma)
+{
+    size_t p = 0;
+    p += (size_t)snprintf(buf, cap, "%s{\"k\":%u,\"c\":%u,\"t\":%u,\"n\":",
+                          comma ? "," : "", (unsigned)v->key,
+                          v->builtin ? 1U : 0U, (unsigned)v->tier);
+    p = json_append_str(buf, cap, p, v->name);
+    p += (size_t)snprintf(buf + p, cap - p, ",\"g\":");
+    p = json_append_str(buf, cap, p, v->group);
+    p += (size_t)snprintf(buf + p, cap - p, ",\"u\":");
+    p = json_append_str(buf, cap, p, v->url);
+    (void)snprintf(buf + p, cap - p, "}");
+}
+
+// GET /stations — full editable list (playable + hidden factory entries).
+static esp_err_t stations_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    esp_err_t err = json_printf(req, "{\"stations\":[");
+    if (err != ESP_OK) return err;
+    char buf[512];
+    for (uint16_t i = 0; i < radio_stations_count() && err == ESP_OK; ++i) {
+        radio_station_view_t v;
+        if (radio_stations_get(i, &v)) {
+            append_station_json(buf, sizeof(buf), &v, i != 0);
+            err = httpd_resp_send_chunk(req, buf, strlen(buf));
+        }
+    }
+    if (err != ESP_OK) return err;
+    err = json_printf(req, "],\"hidden\":[");
+    if (err != ESP_OK) return err;
+    for (uint16_t i = 0; i < radio_stations_hidden_count() && err == ESP_OK; ++i) {
+        radio_station_view_t v;
+        if (radio_stations_get_hidden(i, &v)) {
+            append_station_json(buf, sizeof(buf), &v, i != 0);
+            err = httpd_resp_send_chunk(req, buf, strlen(buf));
+        }
+    }
+    if (err != ESP_OK) return err;
+    (void)json_printf(req, "],\"count\":%u}",
+                      (unsigned)radio_stations_count());
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+// GET /status — the exact state shown on the device panel.
+static esp_err_t status_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    radio_status_t st;
+    radio_app_get_status(&st);
+    radio_station_view_t view;
+    uint16_t key = 0;
+    if (radio_stations_get(st.index, &view)) key = view.key;
+    static const char *state_names[] = {"空闲", "连接中", "播放中", "播放失败"};
+    const char *state = st.state < 4 ? state_names[st.state] : "未知";
+
+    char buf[512];
+    size_t p = 0;
+    p += (size_t)snprintf(buf, sizeof(buf),
+                          "{\"mode\":%u,\"state\":\"%s\",\"paused\":%u,\"idx\":%u,"
+                          "\"key\":%u,\"vol\":%u,\"count\":%u,\"played\":%lu,\"n\":",
+                          radio_app_is_receiver() ? 1U : 0U, state,
+                          st.paused ? 1U : 0U, (unsigned)st.index, (unsigned)key,
+                          (unsigned)radio_app_get_volume(),
+                          (unsigned)radio_stations_count(),
+                          (unsigned long)st.played_ms);
+    p = json_append_str(buf, sizeof(buf), p, st.name ? st.name : "");
+    p += (size_t)snprintf(buf + p, sizeof(buf) - p, ",\"g\":");
+    p = json_append_str(buf, sizeof(buf), p, st.group ? st.group : "");
+    (void)snprintf(buf + p, sizeof(buf) - p, "}");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
+}
+
+// POST /station — act=add|edit|del|restore, k = stable station key.
+static esp_err_t station_handler(httpd_req_t *req)
+{
+    const esp_err_t body_err = read_form_body(req);
+    if (body_err != ESP_OK) return send_text(req, "请求内容过大", 400);
+    char act[16] = {0};
+    char name[RADIO_ST_NAME_MAX] = {0};
+    char url[RADIO_ST_URL_MAX] = {0};
+    char group[RADIO_ST_GROUP_MAX] = {0};
+    field_str(req, "act", act, sizeof(act));
+    field_str(req, "n", name, sizeof(name));
+    field_str(req, "u", url, sizeof(url));
+    field_str(req, "g", group, sizeof(group));
+    const uint32_t raw_key = field_u32(req, "k", 0xFFFFFFFFU);
+    const uint8_t tier = (uint8_t)field_u32(req, "t", 4U);
+    esp_err_t err;
+
+    if (strcmp(act, "add") == 0) {
+        err = radio_stations_add(name, url, group, tier);
+    } else if (raw_key <= 0xFFFFU && strcmp(act, "edit") == 0) {
+        err = radio_stations_update((uint16_t)raw_key, name, url, group, tier);
+    } else if (raw_key <= 0xFFFFU && strcmp(act, "del") == 0) {
+        err = radio_stations_remove((uint16_t)raw_key);
+    } else if (raw_key <= 0xFFFFU && strcmp(act, "restore") == 0) {
+        err = radio_stations_restore((uint16_t)raw_key);
+    } else {
+        return send_text(req, "未知操作或台号无效", 400);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "电台编辑失败 %s: %s", act, esp_err_to_name(err));
+        return send_text(req, "保存失败：NVS 空间不足或台号无效", 500);
+    }
+    return send_text(req, "已保存", 200);
+}
+
+// POST /control — same operations as the three physical keys.
+static esp_err_t control_handler(httpd_req_t *req)
+{
+    const esp_err_t body_err = read_form_body(req);
+    if (body_err != ESP_OK) return send_text(req, "请求内容过大", 400);
+    char act[16] = {0};
+    field_str(req, "act", act, sizeof(act));
+    const uint32_t raw_key = field_u32(req, "k", 0xFFFFFFFFU);
+    const uint32_t val = field_u32(req, "v", 0U);
+    uint16_t index = 0;
+    esp_err_t err = ESP_OK;
+
+    if (strcmp(act, "vol") == 0) {
+        err = radio_app_set_volume((uint8_t)(val > 100U ? 100U : val));
+    } else if (strcmp(act, "mode") == 0) {
+        err = radio_app_set_mode(val ? RADIO_APP_MODE_RECEIVER
+                                     : RADIO_APP_MODE_CONSOLE);
+    } else if (strcmp(act, "pause") == 0 || strcmp(act, "prev") == 0 ||
+               strcmp(act, "next") == 0) {
+        if (!radio_app_is_receiver()) {
+            err = radio_app_set_mode(RADIO_APP_MODE_RECEIVER);
+        }
+        if (err == ESP_OK) {
+            if (strcmp(act, "pause") == 0) err = radio_app_toggle_play_pause();
+            else err = radio_app_play_next(strcmp(act, "next") == 0 ? 1 : -1);
+        }
+    } else if (strcmp(act, "play") == 0 || strcmp(act, "select") == 0) {
+        if (raw_key > 0xFFFFU || !radio_stations_find_key((uint16_t)raw_key, &index)) {
+            return send_text(req, "电台不存在，请刷新列表", 400);
+        }
+        if (strcmp(act, "play") == 0 && !radio_app_is_receiver()) {
+            err = radio_app_set_mode(RADIO_APP_MODE_RECEIVER);
+        }
+        if (err == ESP_OK) {
+            err = strcmp(act, "play") == 0 ? radio_app_play(index)
+                                           : radio_app_select_station(index);
+        }
+    } else {
+        return send_text(req, "未知操作", 400);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "面板同步控制失败 %s: %s", act, esp_err_to_name(err));
+        return send_text(req, "操作失败，请稍后重试", 500);
+    }
+    return send_text(req, "已执行", 200);
+}
+
+static const char MANAGE_HTML[] =
+    "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+    "<meta http-equiv='Content-Type' content='text/html; charset=utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>收音机列表与管理</title><style>"
+    "body{font-family:sans-serif;background:#0b1220;color:#e8f1ff;margin:0;padding:16px}"
+    "h1{font-size:20px}h2{font-size:16px;color:#38bdf8}"
+    "button{margin:3px;padding:7px 11px;border:0;border-radius:6px;background:#2563eb;color:#fff}"
+    "button.d{background:#b91c1c}button.g{background:#166534}"
+    "input,select{padding:7px;margin:3px 0;border-radius:6px;border:1px solid #334155;"
+    "background:#111827;color:#e8f1ff;max-width:100%;box-sizing:border-box}"
+    ".row{display:flex;flex-wrap:wrap;gap:4px;align-items:center}"
+    ".st{padding:8px 0;border-bottom:1px solid #334155}"
+    ".cur{background:#132a45}input.f{display:block;width:100%}"
+    "a{color:#38bdf8}#msg{color:#fcd34d;min-height:20px}"
+    "</style><script src='/manage.js' defer></script></head><body>"
+    "<h1>收音机列表与管理</h1><p><a href='/'>返回配网设置</a></p>"
+    "<div id='ctl'></div><p id='msg'></p><h2>添加 / 修改电台</h2><div id='form'></div>"
+    "<h2>电台列表</h2><div id='list'>加载中…</div>"
+    "<h2>已隐藏的内置台</h2><div id='hidden'></div></body></html>";
+
+static const char MANAGE_JS[] =
+    "var editKey=0,curKey=0;"
+    "function byId(i){return document.getElementById(i);}"
+    "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')"
+    ".replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}"
+    "function note(t){byId('msg').textContent=t;}"
+    "function post(url,data,cb){var x=new XMLHttpRequest();x.open('POST',url,true);"
+    "x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');"
+    "x.onreadystatechange=function(){if(x.readyState!==4)return;"
+    "note(x.responseText||'已完成');if(cb)cb();};x.send(data);}"
+    "function renderCtl(){byId('ctl').innerHTML="
+    "`<div class=row><button data-act=play>播放当前</button>"
+    "<button data-act=pause>播放/暂停</button><button data-act=prev>上一台</button>"
+    "<button data-act=next>下一台</button><button data-act=console>回控制台</button>"
+    "</div><div class=row><label>音量 <input id=vol type=range min=0 max=100></label>"
+    "<span id=state></span></div>`;"
+    "var bs=byId('ctl').querySelectorAll('button');"
+    "for(var i=0;i<bs.length;i++){bs[i].onclick=function(){"
+    "var a=this.getAttribute('data-act'),d;"
+    "if(a==='console')d='act=mode&v=0';"
+    "else if(a==='play'&&curKey)d='act=play&k='+curKey;"
+    "else d='act='+a;"
+    "post('/control',d,refresh);};}"
+    "byId('vol').onchange=function(){post('/control','act=vol&v='+this.value,refresh);};}"
+    "function renderForm(){byId('form').innerHTML="
+    "`<input id=fn class=f placeholder='台名，例如：北京音乐广播'>"
+    "<input id=fu class=f placeholder='流地址 http://...'>"
+    "<input id=fg class=f placeholder='分组，例如：省台'>"
+    "<input id=ft class=f type=number min=0 max=4 value=4 placeholder='分组序号0-4'>"
+    "<div class=row><button id=fadd>添加</button><button id=fedit>保存到当前编辑台</button>"
+    "<button id=fclear>清空</button></div>`;"
+    "byId('fadd').onclick=function(){post('/station','act=add&n='+encodeURIComponent(byId('fn').value)"
+    "+'&u='+encodeURIComponent(byId('fu').value)+'&g='+encodeURIComponent(byId('fg').value)"
+    "+'&t='+encodeURIComponent(byId('ft').value),loadAll);};"
+    "byId('fedit').onclick=function(){if(!editKey){note('请先点列表中某台的“改”');return;}"
+    "post('/station','act=edit&k='+editKey+'&n='+encodeURIComponent(byId('fn').value)"
+    "+'&u='+encodeURIComponent(byId('fu').value)+'&g='+encodeURIComponent(byId('fg').value)"
+    "+'&t='+encodeURIComponent(byId('ft').value),loadAll);};"
+    "byId('fclear').onclick=function(){editKey=0;byId('fn').value='';byId('fu').value='';"
+    "byId('fg').value='';byId('ft').value=4;};}"
+    "function edit(v){editKey=v.k;byId('fn').value=v.n;byId('fu').value=v.u;"
+    "byId('fg').value=v.g;byId('ft').value=v.t;note('正在修改：'+v.n);}"
+    "function rowHtml(v,hidden){var acts=hidden?'<button class=g data-o=restore>恢复</button>':"
+    "'<button data-o=edit>改</button><button class=d data-o=del>删</button>';"
+    "return `<div class=st data-k=${v.k}><b>${esc(v.n)}</b> <small>[${esc(v.g)}]</small>"
+    "<br><small>${esc(v.u)}</small><div class=row><button data-o=play>听</button>"
+    "<button data-o=sel>选中</button>${acts}</div></div>`;} "
+    "function wire(id,hidden){var box=byId(id),rs=box.querySelectorAll('.st');"
+    "for(var i=0;i<rs.length;i++){rs[i].querySelectorAll('button').forEach(function(b){"
+    "b.onclick=function(){var k=this.parentNode.parentNode.getAttribute('data-k');"
+    "var o=this.getAttribute('data-o');"
+    "if(o==='play'||o==='sel')post('/control','act='+(o==='play'?'play':'select')+'&k='+k,refresh);"
+    "else if(o==='edit'){var d=null;"
+    "fetch('/stations').then(function(r){return r.json();}).then(function(j){"
+    "j.stations.forEach(function(v){if(String(v.k)===String(k))d=v;});if(d)edit(d);});}"
+    "else if(o==='del'){if(confirm('确定删除这个电台？'))post('/station','act=del&k='+k,loadAll);}"
+    "else if(o==='restore')post('/station','act=restore&k='+k,loadAll);};});}}"
+    "function loadAll(){var x=new XMLHttpRequest();x.open('GET','/stations',true);"
+    "x.onreadystatechange=function(){if(x.readyState!==4||x.status!==200)return;"
+    "var d=JSON.parse(x.responseText),h='',i;"
+    "for(i=0;i<d.stations.length;i++)h+=rowHtml(d.stations[i],false);"
+    "byId('list').innerHTML=h||'暂无电台';h='';"
+    "for(i=0;i<d.hidden.length;i++)h+=rowHtml(d.hidden[i],true);"
+    "byId('hidden').innerHTML=h||'无';wire('list',false);wire('hidden',true);};x.send();}"
+    "function refresh(){var x=new XMLHttpRequest();x.open('GET','/status',true);"
+    "x.onreadystatechange=function(){if(x.readyState!==4||x.status!==200)return;"
+    "var d=JSON.parse(x.responseText);curKey=d.key;"
+    "if(byId('vol'))byId('vol').value=d.vol;"
+    "if(byId('state'))byId('state').textContent=(d.mode?'收音机':'控制台')+' / '+d.state+"
+    "' / '+d.n+' / '+d.count+'台';"
+    "var rs=byId('list').querySelectorAll('.st');"
+    "for(var i=0;i<rs.length;i++)rs[i].className='st'+(String(rs[i].getAttribute('data-k'))===String(d.key)?' cur':'');"
+    "};x.send();}"
+    "renderCtl();renderForm();loadAll();refresh();setInterval(refresh,2000);";
+
+static esp_err_t manage_handler(httpd_req_t *req)
+{
+    return send_html(req, MANAGE_HTML);
+}
+
+static esp_err_t manage_js_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/javascript; charset=utf-8");
+    return httpd_resp_send(req, MANAGE_JS, HTTPD_RESP_USE_STRLEN);
+}
+
 esp_err_t app_provision_start(void)
 {
     if (s_active) return ESP_OK;
@@ -514,9 +826,9 @@ esp_err_t app_provision_start(void)
     }
 
     wifi_config_t ap_cfg = {0};
-    snprintf((char *)ap_cfg.ap.ssid, sizeof(ap_cfg.ap.ssid), "AI-Passport-ICOM");
+    snprintf((char *)ap_cfg.ap.ssid, sizeof(ap_cfg.ap.ssid), APP_PROVISION_AP_SSID);
     ap_cfg.ap.ssid_len = strlen((const char *)ap_cfg.ap.ssid);
-    snprintf((char *)ap_cfg.ap.password, sizeof(ap_cfg.ap.password), "7100pass");
+    snprintf((char *)ap_cfg.ap.password, sizeof(ap_cfg.ap.password), APP_PROVISION_AP_PASS);
     ap_cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
     ap_cfg.ap.max_connection = 4;
     // Reopening provisioning is possible while a STA link is running (the
@@ -533,17 +845,29 @@ esp_err_t app_provision_start(void)
 
     httpd_config_t httpd_cfg = HTTPD_DEFAULT_CONFIG();
     httpd_cfg.server_port = 80;
-    httpd_cfg.max_uri_handlers = 6;
+    httpd_cfg.max_uri_handlers = 10;
     err = httpd_start(&s_httpd, &httpd_cfg);
     if (err != ESP_OK) return err;
     httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = root_handler};
     httpd_uri_t save = {.uri = "/save", .method = HTTP_POST, .handler = save_handler};
     httpd_uri_t scan = {.uri = "/scan", .method = HTTP_GET, .handler = scan_handler};
     httpd_uri_t action = {.uri = "/action", .method = HTTP_POST, .handler = action_handler};
+    httpd_uri_t stations = {.uri = "/stations", .method = HTTP_GET, .handler = stations_handler};
+    httpd_uri_t status = {.uri = "/status", .method = HTTP_GET, .handler = status_handler};
+    httpd_uri_t station = {.uri = "/station", .method = HTTP_POST, .handler = station_handler};
+    httpd_uri_t control = {.uri = "/control", .method = HTTP_POST, .handler = control_handler};
+    httpd_uri_t manage = {.uri = "/manage", .method = HTTP_GET, .handler = manage_handler};
+    httpd_uri_t manage_js = {.uri = "/manage.js", .method = HTTP_GET, .handler = manage_js_handler};
     (void)httpd_register_uri_handler(s_httpd, &root);
     (void)httpd_register_uri_handler(s_httpd, &save);
     (void)httpd_register_uri_handler(s_httpd, &scan);
     (void)httpd_register_uri_handler(s_httpd, &action);
+    (void)httpd_register_uri_handler(s_httpd, &stations);
+    (void)httpd_register_uri_handler(s_httpd, &status);
+    (void)httpd_register_uri_handler(s_httpd, &station);
+    (void)httpd_register_uri_handler(s_httpd, &control);
+    (void)httpd_register_uri_handler(s_httpd, &manage);
+    (void)httpd_register_uri_handler(s_httpd, &manage_js);
 
     s_active = true;
     ESP_LOGI(TAG, "配网页面已启动: 192.168.4.1");

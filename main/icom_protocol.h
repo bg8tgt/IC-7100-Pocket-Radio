@@ -121,12 +121,13 @@ bool icom_ptt_display_state(bool local_ptt, bool reported_ptt);
 // memory channel/bank the rig needs a moment to switch (a TCP serial server
 // may batch frames for ~200 ms), so 0x03 must be retried until one reply
 // arrives. Kept free of ESP-IDF/LVGL deps so the timing is host-testable.
-#define ICOM_REREAD_INTERVAL_US 100000  // 100 ms between retries
-#define ICOM_REREAD_TIMEOUT_US 2000000  // give up after 2 s of silence
+#define ICOM_REREAD_INTERVAL_US 80000   // 80 ms between retries
+#define ICOM_REREAD_TIMEOUT_US 1200000  // give up after 1.2 s of silence
 // The rig stops answering briefly while it switches memory channels/banks and
-// while the TCP serial server batches frames (~200 ms). Waiting before the
-// first 0x03 avoids burning the first query inside that dead window.
-#define ICOM_REREAD_FIRST_DELAY_US 250000  // 250 ms before the first 0x03
+// while the TCP serial server batches frames. 60 ms is past the CI-V switch
+// window on an IC-7100 but still well under one UI refresh, so the readout
+// follows a channel change immediately instead of lagging a quarter second.
+#define ICOM_REREAD_FIRST_DELAY_US 60000  // 60 ms before the first 0x03
 
 typedef struct {
     bool active;

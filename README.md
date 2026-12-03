@@ -22,6 +22,7 @@
 - **频谱显示** — 有界的 64 段频谱历史；逻辑独立于 LVGL，可单独做主机测试。
 - **电池状态** — 读取电量计，显示百分比与四段电量图标；未装电量计时按不可用处理。
 - **配网页** — 连接热点 `AI-Passport-ICOM` 后访问 `192.168.4.1`，设置 Wi‑Fi、电台 IP/端口、CI‑V 地址等参数，保存在 NVS 中，掉电不丢失。
+- **网络收音机** — 不接电台时可用同一块屏幕播放网络电台（MP3 直播流）：独立取流任务 + 环形缓冲，切台、断流自动重连；内置台可改名、换地址、隐藏，另可添加自定义台。网页 `/manage` 与面板同步控制，增删电台、改显示名都会立即反映到设备上。
 
 CI‑V 帧格式为 `FE FE 88 E0 <命令> FD`。传输、协议编解码、界面、电量与频谱逻辑相互分离，协议和界面辅助代码都有主机侧测试。
 
@@ -44,7 +45,10 @@ CI‑V 帧格式为 `FE FE 88 E0 <命令> FD`。传输、协议编解码、界�
 | `main/app_ui.c`、`app_ui.h` | 页面、按键动作、LVGL 控件与中文字体 |
 | `main/app_audio.c`、`app_audio.h` | 音频通道与编解码器 |
 | `main/app_config.c`、`app_config.h` | NVS 参数存储 |
-| `main/app_provision.c`、`app_provision.h` | SoftAP 配网页与保存处理 |
+| `main/app_provision.c`、`app_provision.h` | SoftAP 配网页、电台管理与保存处理 |
+| `main/radio_app.c`、`radio_app.h` | 网络收音机：取流任务、环形缓冲、ICY 处理与播放调度 |
+| `main/radio_stations.c`、`radio_stations.h` | 电台表与自定义台的 NVS 存储 |
+| `components/radio_decoder/` | MP3 解码组件与内置电台表 |
 | `main/battery_status.c`、`main/waterfall.c` | 电量显示与有界频谱历史 |
 | `components/bsp/` | 显示、按键、I2C、电池与音频板级支持 |
 | `tests/` | 协议、电量、频谱、按键保护等主机单元测试 |

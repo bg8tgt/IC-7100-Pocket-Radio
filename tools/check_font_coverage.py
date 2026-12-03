@@ -30,6 +30,17 @@ SOURCES = (
     # Network status/toast strings are also rendered by LVGL labels.
     ROOT / "main" / "icom_net.c",
     ROOT / "main" / "main.c",
+    # 收音机台名/分组由 LVGL 标签直接显示，必须纳入字库覆盖检查。
+    ROOT / "components" / "radio_decoder" / "stations_table.h",
+)
+# 兜底：编译进固件的其余源文件里也可能出现运行时显示的中文（toast、
+# 状态文本等）。扫描全部参与构建的 .c/.h，避免再出现"某处中文没进字库"
+# 导致 LVGL 渲染成方框"口"。app_provision.c 的网页文案由浏览器字体渲染，
+# 纳入也只会多几个字形，不会出错，故不做例外。
+EXTRA_GLOBS = (
+    (ROOT / "main", "*.c"),
+    (ROOT / "main", "*.h"),
+    (ROOT / "components" / "radio_decoder", "*.h"),
 )
 FONT_CANDIDATES = (
     # The app ships a generated subset because the LVGL built-in CJK subset
@@ -40,13 +51,20 @@ FONT_CANDIDATES = (
     ROOT / "managed_components" / "lvgl__lvgl" / "src" / "fonts"
     / "lv_font_source_han_sans_sc_16_cjk.c",
 )
-# CJK ideographs/punctuation plus the two non-CJK glyphs the UI uses inline:
-# U+25CF black circle (● PTT/RX indicator) and U+00B7 middle dot (·).
-CJK_RANGE = re.compile(
-    r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f\u25cf\u00b7]"
-)
-# ASCII strings and format specifiers are not part of the CJK coverage check.
+# 凡是画到屏幕上的字符串，任何非 ASCII 字符都必须有字形。过去只枚举 CJK 区
+# 和 ●/·/±，U+2212（−）与 U+2026（…）就漏了过去，界面直接渲染成"口"。
+def needs_glyph(ch: str) -> bool:
+    return ord(ch) >= 0x80
+
+
+# ASCII strings and format specifiers are not part of the glyph coverage check.
 STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def strip_comments(text: str) -> str:
+    """去掉注释：中文注释不需要进字库，否则会把无关汉字也算成缺字。"""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r"//[^\n]*", "", text)
 
 
 def decode_c_literal(raw: str) -> str:
@@ -95,15 +113,17 @@ def collect_codepoints() -> tuple[dict[int, str], list[str]]:
     """Return {codepoint: sample literal} and the source paths scanned."""
     found: dict[int, str] = {}
     scanned: list[str] = []
-    for path in SOURCES:
-        if not path.is_file():
-            continue
+    paths = {p for p in SOURCES if p.is_file()}
+    for directory, pattern in EXTRA_GLOBS:
+        if directory.is_dir():
+            paths.update(p for p in directory.glob(pattern) if p.is_file())
+    for path in sorted(paths):
         scanned.append(str(path.relative_to(ROOT)))
-        text = path.read_text(encoding="utf-8")
+        text = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
         for match in STRING_RE.finditer(text):
             decoded = decode_c_literal(match.group(1))
             for ch in decoded:
-                if CJK_RANGE.match(ch):
+                if needs_glyph(ch):
                     found.setdefault(ord(ch), decoded)
     return found, scanned
 

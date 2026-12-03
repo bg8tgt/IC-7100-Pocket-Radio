@@ -39,6 +39,11 @@ locally between this device and your IC-7100.
 - **Provisioning page** — connect to the `AI-Passport-ICOM` hotspot and visit
   `192.168.4.1` to set Wi-Fi, radio IP/port, CI-V address and other settings.
   Everything is persisted in NVS.
+- **Internet radio** — the same screen can play MP3 streams when no radio is
+  attached: a dedicated fetch task plus ring buffer, automatic reconnect on
+  station switch or stream loss. Built-in stations can be renamed, re-pointed
+  or hidden, and you can add your own. The `/manage` page stays in sync with the
+  panel, so edits show up on the device immediately.
 
 CI-V frames use `FE FE 88 E0 <command> FD`. Transport, protocol encoding, UI,
 battery and spectrum logic are separated, with host-side tests for the pure
@@ -67,7 +72,10 @@ short/double press and returns with a long press.
 | `main/app_ui.c`, `.h` | Screens, key actions, LVGL widgets, CJK font |
 | `main/app_audio.c`, `.h` | Audio path and codec handling |
 | `main/app_config.c`, `.h` | NVS-backed configuration |
-| `main/app_provision.c`, `.h` | SoftAP provisioning form and handlers |
+| `main/app_provision.c`, `.h` | SoftAP provisioning form, station management and handlers |
+| `main/radio_app.c`, `.h` | Internet radio: fetch task, ring buffer, ICY parsing, playback scheduling |
+| `main/radio_stations.c`, `.h` | Station table and NVS storage for custom stations |
+| `components/radio_decoder/` | MP3 decoder component and built-in station table |
 | `main/battery_status.c`, `main/waterfall.c` | Battery presentation and bounded spectrum history |
 | `components/bsp/` | Display, button, I2C, battery and audio board support |
 | `tests/` | Host unit tests (protocol, battery, spectrum, key guard, etc.) |

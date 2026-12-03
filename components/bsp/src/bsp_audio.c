@@ -447,10 +447,18 @@ esp_err_t bsp_audio_set_format(uint32_t hz, uint8_t bits, uint8_t ch) {
     if (!s_dev && (e = audio_create_codec()) != ESP_OK) goto fail;
     s_io_error = ESP_CODEC_DEV_OK;
 
+    // 声道掩码必须与实际声道数一致。此前恒为 MAKE_CHANNEL_MASK(0)，
+    // 导致 2ch 流仍被 I2S 配成 MONO 单 slot：每秒只消耗单声道数据量，
+    // 双声道 PCM 写入被反压阻塞，听感就是"严重慢放"。
+    //   ch=1 → bit0（左 slot，MONO）
+    //   ch=2 → bit0|bit1（STEREO，I2S_STD_SLOT_BOTH）
+    const uint16_t ch_mask = (ch >= 2)
+        ? (ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1))
+        : ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0);
     esp_codec_dev_sample_info_t fs = {
         .bits_per_sample = bits,
         .channel = ch,
-        .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0),
+        .channel_mask = ch_mask,
         .sample_rate = hz,
         .mclk_multiple = 0,          // 0 → 驱动按默认 256xfs 取 MCLK
     };

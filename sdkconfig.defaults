@@ -35,6 +35,11 @@ CONFIG_LV_USE_CLIB_MALLOC=y
 
 # --- 系统 ---
 CONFIG_FREERTOS_HZ=1000
+# 网络收音机直播流：默认 TCP 窗口 5760B（128kbps 约 360ms）偏小，
+# 丢包/突发后恢复慢，表现为 fetch 任务等待、播放端缓冲见底。放大窗口与
+# 接收邮箱，让 Wi-Fi 抖动在 TCP 层被吸收，而不是传到 I2S。
+CONFIG_LWIP_TCP_WND_DEFAULT=14360
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
 
 # --- Bluetooth LE / NimBLE ---
 # ESP32-C3 仅支持 BLE；示例只启用单连接 peripheral 所需的最小 host 配置。

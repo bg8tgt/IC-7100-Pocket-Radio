@@ -8,6 +8,9 @@
 #include <stdint.h>
 
 esp_err_t icom_net_start(void);
+// 只初始化并连接 Wi-Fi STA，不启动 CI-V/音频控制台任务。
+// 收音机模式用它在没有 icom_net 任务的情况下联网播放。
+esp_err_t icom_net_wifi_ensure_connected(void);
 void icom_net_stop(void);
 void icom_net_request_reconnect(void);
 void icom_net_cancel_reconnect(void);
