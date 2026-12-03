@@ -2,7 +2,17 @@
 
 # IC-7100 随身控制台
 
+<p align="center">
+  <img src="assets/images/ic7100_shortwave_cover.png" alt="短波电台氛围图" width="420">
+</p>
+<p align="center"><sub>短波电台氛围图（示意图，非实物照片）</sub></p>
+
 基于 **ESP32-C3** 的 ICOM IC-7100 手持 CI‑V 控制台。一块 240×320 屏幕加三个按键，就能把电台变成可随身携带的控制头：调频率、切记忆频道、按键发射、读取实时仪表。设备通过 Wi‑Fi 内的 TCP 串口透传连接 IC‑7100，**不需要 FoloToy AI Passport 账号、云服务或配套 App**，全部功能在本机与电台之间完成。
+
+<p align="center">
+  <img src="assets/images/ic7100_home_ui_preview.png" alt="IC-7100 控制台主页界面预览" width="360">
+</p>
+<p align="center"><sub>控制台主页界面预览（示意图）</sub></p>
 
 ## 功能
 

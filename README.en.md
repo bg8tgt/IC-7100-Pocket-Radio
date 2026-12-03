@@ -2,12 +2,22 @@ English · [简体中文](README.md)
 
 # IC-7100 Pocket Radio
 
+<p align="center">
+  <img src="assets/images/ic7100_shortwave_cover.png" alt="Shortwave radio illustration" width="420">
+</p>
+<p align="center"><sub>Shortwave radio illustration (concept image, not a product photo)</sub></p>
+
 A pocket CI-V console for the **ICOM IC-7100**, built on ESP32-C3. It turns a
 240×320 display and three keys into a handheld control head for the radio:
 change frequency and memory channels, key the transmitter, and read live
 meters over a TCP serial passthrough on your Wi-Fi network. No FoloToy AI
 Passport account, cloud service, or companion app is needed; everything runs
 locally between this device and your IC-7100.
+
+<p align="center">
+  <img src="assets/images/ic7100_home_ui_preview.png" alt="IC-7100 console home screen preview" width="360">
+</p>
+<p align="center"><sub>Home screen preview (concept image)</sub></p>
 
 ## What it does
 
