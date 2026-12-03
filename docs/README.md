@@ -46,11 +46,19 @@ link.
 | Middle | Frequency / memory channel down | Unassigned | PTT after about 0.5 s; release stops transmit |
 | OK | Toggle V/M mode | Previous memory channel in M mode; custom side action in VFO mode | Open settings |
 
-The settings menu has 10 items: operating mode, tuning step, transmit power,
+The settings menu has 12 items: operating mode, tuning step, transmit power,
 noise reduction, V/M mode, memory bank, receive volume, top-key action,
-middle-key action, and network/provisioning. In the menu, a top-key short press
-increases a value and double/long press decreases it; OK cycles items with
-short/double press and returns with a long press.
+middle-key action, network/provisioning, setup hotspot, and switch program. In
+the menu, a top-key short press increases a value and double/long press
+decreases it; OK cycles items with short/double press and returns with a long
+press.
+
+Item 12, "Switch program", uses the top key to swap between the IC-7100 console
+and the internet radio; the two programs are mutually exclusive. In the radio,
+top/middle short presses change station, holding either adjusts volume, OK plays
+or pauses and a long press returns to the console. With the hotspot on,
+`192.168.4.1` → "Station list & management" lets you add, rename or hide
+stations.
 
 On the network screen, a short OK press starts the provisioning hotspot and a
 long press returns.

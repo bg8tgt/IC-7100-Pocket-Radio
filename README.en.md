@@ -7,12 +7,18 @@ English · [简体中文](README.md)
 </p>
 <p align="center"><sub>Shortwave radio illustration (concept image, not a product photo)</sub></p>
 
-A pocket CI-V console for the **ICOM IC-7100**, built on ESP32-C3. It turns a
-240×320 display and three keys into a handheld control head for the radio:
-change frequency and memory channels, key the transmitter, and read live
-meters over a TCP serial passthrough on your Wi-Fi network. No FoloToy AI
-Passport account, cloud service, or companion app is needed; everything runs
-locally between this device and your IC-7100.
+A pocket CI-V console for the **ICOM IC-7100**, built on ESP32-C3: a 240×320
+display and three keys become a handheld control head. The top key steps the
+frequency up, the middle key down, OK toggles V/M, and in M mode a double-press
+of the top key changes banks A–E. Hold the middle key to transmit and release to
+stop. Frequency and mode stay on screen next to live signal, power, SWR, voltage
+and current meters, so you can read the rig without standing next to it.
+
+Everything runs over a TCP serial passthrough on your Wi-Fi network: no FoloToy
+AI Passport account, cloud service, or companion app is needed. When no radio is
+attached, the same screen switches to the internet radio - 130 Chinese stations,
+tap to change, hold to adjust volume, one key to pause. The two programs are
+mutually exclusive and switch with a single key.
 
 <p align="center">
   <img src="assets/images/ic7100_home_ui_preview.png" alt="IC-7100 console home screen preview" width="360">
@@ -57,11 +63,34 @@ helpers.
 | Middle | Frequency / channel down | Unassigned | PTT, release to stop |
 | OK | V/M mode toggle | Previous memory channel (M mode), custom side action (VFO mode) | Settings menu |
 
-The settings menu has 10 items: operating mode, tuning step, transmit power,
+The settings menu has 12 items: operating mode, tuning step, transmit power,
 noise reduction, V/M mode, memory bank, receive volume, top-key action,
-middle-key action, and network/provisioning. In the menu, a top-key short press
-increases a value and double/long press decreases it; OK cycles items with
-short/double press and returns with a long press.
+middle-key action, network/provisioning, setup hotspot, and switch program. In
+the menu, a top-key short press increases a value and double/long press
+decreases it; OK cycles items with short/double press and returns with a long
+press.
+
+## Internet radio
+
+In Settings go to 12/12 "Switch program" and press the top key; long-press OK in
+the radio to return to the console. The two programs are mutually exclusive -
+only one runs at a time.
+
+| Key | Short press | Long press |
+| --- | --- | --- |
+| Top | Next station | Volume +5 |
+| Middle | Previous station | Volume −5 |
+| OK | Play / pause | Back to the IC-7100 console |
+
+- 130 built-in Chinese stations played as MP3 streams, with a short pre-buffer
+  before the first sound.
+- Fetching and playback run in separate tasks around a ring buffer; when a
+  station closes a segment, playback rejoins in the background, so audio keeps
+  going and the screen never falls back to "Connecting".
+- With the setup hotspot on, `192.168.4.1` → "Station list & management" lets
+  you add, rename, hide or restore stations and play one directly; changes stay
+  in sync with the panel.
+- Stations and custom entries live in NVS and survive power loss.
 
 ## Code layout
 
